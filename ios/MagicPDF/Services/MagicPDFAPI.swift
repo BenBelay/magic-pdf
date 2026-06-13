@@ -74,6 +74,8 @@ struct AICommandRequest: Codable {
     var pageIndex: Int
     var selectedText: String
     var pageText: String
+    var selectionImageMimeType: String?
+    var selectionImageBase64: String?
 }
 
 struct InterpretRequest: Codable {
@@ -198,10 +200,6 @@ private extension ImageResponse {
             <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
               <feDropShadow dx="0" dy="10" stdDeviation="8" flood-color="#0f172a" flood-opacity="0.14" />
             </filter>
-            <style>
-              .title { font: 700 34px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #111827; }
-              .caption { font: 600 18px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #475569; }
-            </style>
           </defs>
           <rect width="900" height="640" fill="#f8fafc" />
           <circle cx="724" cy="124" r="54" fill="#facc15" />
@@ -222,8 +220,6 @@ private extension ImageResponse {
             <circle cx="506" cy="278" r="34" fill="#ffffff" opacity="0.82" />
             <rect x="372" y="252" width="96" height="18" rx="9" fill="#bfdbfe" />
           </g>
-          <text x="450" y="530" class="title" text-anchor="middle">\(escapedTitle)</text>
-          <text x="450" y="566" class="caption" text-anchor="middle">flat vector icon</text>
         </svg>
         """
     }
@@ -243,5 +239,82 @@ private extension ImageResponse {
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
             .replacingOccurrences(of: "'", with: "&apos;")
+    }
+}
+
+// Future integration skeletons only.
+//
+// These types are intentionally not called by the current UI or API layer. They
+// document the planned client-side boundaries for CopilotKit AG-UI, A2UI, and
+// Linkup without implying those services are active.
+enum FutureAgentIntegrationSkeleton {
+    static let runtimeEnabled = false
+
+    struct CopilotKitAGUIEvent: Codable, Hashable {
+        var type: String
+        var runID: String
+        var timestamp: Date
+        var payload: [String: String]
+
+        static func runStarted(commandText: String, selectedText: String) -> Self {
+            CopilotKitAGUIEvent(
+                type: "run_started",
+                runID: "pending-run",
+                timestamp: Date(),
+                payload: [
+                    "commandText": commandText,
+                    "selectedTextLength": String(selectedText.count)
+                ]
+            )
+        }
+
+        static func runFinished(objectKind: WorkspaceObject.Kind, title: String) -> Self {
+            CopilotKitAGUIEvent(
+                type: "run_finished",
+                runID: "pending-run",
+                timestamp: Date(),
+                payload: [
+                    "objectKind": objectKind.rawValue,
+                    "title": title
+                ]
+            )
+        }
+    }
+
+    struct A2UIComponent: Codable, Hashable {
+        var name: String
+        var version: String
+        var enabled: Bool
+        var controls: [Control]
+
+        struct Control: Codable, Hashable {
+            var type: String
+            var id: String
+            var options: [String]
+        }
+
+        static let flatImageControls = A2UIComponent(
+            name: "FlatImageControls",
+            version: "0.0-skeleton",
+            enabled: false,
+            controls: [
+                Control(type: "segmented", id: "style", options: ["flat", "icon", "infographic"]),
+                Control(type: "select", id: "palette", options: ["blue", "gray", "orange", "yellow"]),
+                Control(type: "button", id: "regenerate", options: [])
+            ]
+        )
+    }
+
+    struct LinkupRetrievalRequest: Codable, Hashable {
+        var query: String
+        var selectedText: String
+        var enabled: Bool = false
+    }
+
+    struct LinkupRetrievalResponse: Codable, Hashable {
+        var provider = "linkup"
+        var enabled = false
+        var results: [String] = []
+        var note = "Skeleton only. Linkup retrieval is not active in this client."
     }
 }

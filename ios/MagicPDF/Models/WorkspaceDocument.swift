@@ -5,6 +5,7 @@ import PDFKit
 final class WorkspaceDocument: ObservableObject {
     @Published private(set) var pdfURL: URL?
     @Published var objects: [WorkspaceObject] = []
+    @Published var readingMarks: [ReadingMark] = []
     @Published var isProcessingCommand = false
     @Published var lastError: String?
     private var processingCommandCount = 0
@@ -20,6 +21,7 @@ final class WorkspaceDocument: ObservableObject {
         do {
             pdfURL = try importPDF(from: url)
             objects = []
+            readingMarks = []
             lastError = nil
         } catch {
             lastError = error.localizedDescription
@@ -28,6 +30,29 @@ final class WorkspaceDocument: ObservableObject {
 
     func addObject(_ object: WorkspaceObject) {
         objects.append(object)
+    }
+
+    func replaceObject(id: UUID, with object: WorkspaceObject) {
+        guard let index = objects.firstIndex(where: { $0.id == id }) else {
+            objects.append(object)
+            return
+        }
+
+        objects[index] = object
+    }
+
+    func removeObject(id: UUID) {
+        objects.removeAll { $0.id == id }
+    }
+
+    func beginReadingMark(commandText: String) -> UUID {
+        let mark = ReadingMark(commandText: commandText)
+        readingMarks.append(mark)
+        return mark.id
+    }
+
+    func endReadingMark(id: UUID) {
+        readingMarks.removeAll { $0.id == id }
     }
 
     func beginCommandProcessing() {
@@ -63,5 +88,17 @@ final class WorkspaceDocument: ObservableObject {
 
         try fileManager.copyItem(at: sourceURL, to: destinationURL)
         return destinationURL
+    }
+}
+
+struct ReadingMark: Identifiable, Hashable {
+    let id: UUID
+    var commandText: String
+    var createdAt: Date
+
+    init(id: UUID = UUID(), commandText: String, createdAt: Date = Date()) {
+        self.id = id
+        self.commandText = commandText
+        self.createdAt = createdAt
     }
 }

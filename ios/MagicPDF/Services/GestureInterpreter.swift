@@ -6,6 +6,10 @@ import Vision
 struct GestureInterpreter {
     private let maximumCommandDistance: CGFloat = 220
 
+    func normalizedCommandText(from text: String) -> String? {
+        normalizeCommand(text)
+    }
+
     func interpret(drawing: PKDrawing, canvasBounds: CGRect) -> PencilCommand? {
         guard let stroke = drawing.strokes.last else {
             return nil
@@ -55,9 +59,19 @@ struct GestureInterpreter {
         return targetCommands
     }
 
-    func interpretIntentCommands(strokes: [[CGPoint]], canvasBounds: CGRect) async -> [PencilCommand] {
+    func interpretIntentCommands(
+        strokes: [[CGPoint]],
+        canvasBounds: CGRect,
+        additionalTargets: [PencilCommand] = []
+    ) async -> [PencilCommand] {
         let classified = classifyBatch(strokes: strokes, canvasBounds: canvasBounds)
-        guard !classified.targets.isEmpty,
+        let targets = uniqueTargets(
+            classified.targets + additionalTargets.map {
+                TargetCandidate(gestureType: $0.gestureType, bounds: $0.viewBounds.intersection(canvasBounds))
+            }
+        )
+
+        guard !targets.isEmpty,
               !classified.handwritingGroups.isEmpty else {
             return []
         }
@@ -73,7 +87,7 @@ struct GestureInterpreter {
             return []
         }
 
-        return match(commandCandidates: commandCandidates, to: classified.targets, canvasBounds: canvasBounds)
+        return match(commandCandidates: commandCandidates, to: targets, canvasBounds: canvasBounds)
     }
 
     private func classifyBatch(strokes: [[CGPoint]], canvasBounds: CGRect) -> BatchClassification {
@@ -136,6 +150,25 @@ struct GestureInterpreter {
             return targetCenterY > group.bounds.minY + groupVerticalPadding &&
                 targetCenterY < group.bounds.maxY - groupVerticalPadding
         }
+    }
+
+    private func uniqueTargets(_ targets: [TargetCandidate]) -> [TargetCandidate] {
+        var result: [TargetCandidate] = []
+
+        for target in targets where !target.bounds.isNull && !target.bounds.isEmpty {
+            let alreadyIncluded = result.contains { existing in
+                existing.gestureType == target.gestureType &&
+                    distanceBetweenRects(existing.bounds, target.bounds) < 18 &&
+                    abs(existing.bounds.width - target.bounds.width) < 22 &&
+                    abs(existing.bounds.height - target.bounds.height) < 22
+            }
+
+            if !alreadyIncluded {
+                result.append(target)
+            }
+        }
+
+        return result
     }
 
     private func groupHandwritingStrokes(_ strokes: [[CGPoint]]) -> [HandwritingGroup] {
@@ -203,11 +236,6 @@ struct GestureInterpreter {
     private func recognizeCommand(in group: HandwritingGroup) async -> HandwrittenCommandCandidate? {
         let commandGroups = commandCandidateGroups(from: group)
 
-        for commandGroup in commandGroups where isQuestionMarkCandidate(commandGroup) {
-            print("[MagicPDF] handwriting command recognized command=explain raw=? confidence=0.86 bounds=\(commandGroup.bounds)")
-            return HandwrittenCommandCandidate(commandText: "explain", rawText: "?", bounds: commandGroup.bounds, confidence: 0.86)
-        }
-
         var recognizedCandidates: [(group: HandwritingGroup, text: String, confidence: Float)] = []
         for commandGroup in commandGroups {
             let groupCandidates = handwritingRenderVariants(for: commandGroup)
@@ -248,6 +276,11 @@ struct GestureInterpreter {
                 bounds: matchedGroup.bounds,
                 confidence: fallback.confidence
             )
+        }
+
+        for commandGroup in commandGroups where isQuestionMarkCandidate(commandGroup) {
+            print("[MagicPDF] handwriting command recognized command=explain raw=? confidence=0.86 bounds=\(commandGroup.bounds)")
+            return HandwrittenCommandCandidate(commandText: "explain", rawText: "?", bounds: commandGroup.bounds, confidence: 0.86)
         }
 
         if !candidates.isEmpty {
@@ -703,6 +736,14 @@ struct GestureInterpreter {
             return "explain"
         }
 
+        if let singleLetterMatch = singleLetterCommand(compact) {
+            return singleLetterMatch
+        }
+
+        if let directNoisyMatch = noisyShortCommandMatch(compact) {
+            return directNoisyMatch
+        }
+
         let aliases = commandAliases()
 
         for alias in aliases {
@@ -711,17 +752,24 @@ struct GestureInterpreter {
             }
         }
 
-        let closeMatches = aliases.compactMap { alias -> (command: String, distance: Int, wordLength: Int)? in
+        let closeMatches = aliases.compactMap { alias -> (command: String, distance: Int, wordLength: Int, similarity: CGFloat)? in
             guard let bestMatch = alias.words
                 .map({ (word: $0, distance: editDistance(between: compact, and: $0)) })
                 .min(by: { $0.distance < $1.distance }) else {
                 return nil
             }
 
-            return (alias.command, bestMatch.distance, bestMatch.word.count)
+            let maxLength = max(compact.count, bestMatch.word.count)
+            let similarity = maxLength > 0 ? 1 - (CGFloat(bestMatch.distance) / CGFloat(maxLength)) : 0
+            return (alias.command, bestMatch.distance, bestMatch.word.count, similarity)
         }
 
-        guard let bestMatch = closeMatches.min(by: { $0.distance < $1.distance }) else {
+        guard let bestMatch = closeMatches.max(by: { first, second in
+            if first.similarity == second.similarity {
+                return first.distance > second.distance
+            }
+            return first.similarity < second.similarity
+        }) else {
             return nil
         }
 
@@ -735,11 +783,42 @@ struct GestureInterpreter {
             allowedDistance = 3
         }
 
-        if bestMatch.distance <= allowedDistance {
+        let minimumSimilarity: CGFloat = compact.count <= 4 ? 0.5 : 0.56
+        if bestMatch.distance <= allowedDistance && bestMatch.similarity >= minimumSimilarity {
             return bestMatch.command
         }
 
         return nil
+    }
+
+    private func singleLetterCommand(_ compact: String) -> String? {
+        switch compact {
+        case "e":
+            return "explain"
+        case "w":
+            return "why"
+        case "y":
+            return "why"
+        case "s":
+            return "summarize"
+        case "d":
+            return "diagram"
+        case "im":
+            return "image"
+        default:
+            return nil
+        }
+    }
+
+    private func noisyShortCommandMatch(_ compact: String) -> String? {
+        switch compact {
+        case "cras", "craw", "drau", "daw", "dawh", "drow", "drw":
+            return "draw"
+        case "gras":
+            return "diagram"
+        default:
+            return nil
+        }
     }
 
     private func bestVocabularyCommand(from candidates: [(text: String, confidence: Float)]) -> (command: String, rawText: String, confidence: Float)? {
@@ -806,6 +885,8 @@ struct GestureInterpreter {
 
     private func commandVocabularyWords() -> [String] {
         Array(Set(commandAliases().flatMap(\.words) + [
+            "e", "E", "w", "W", "y", "Y", "s", "S", "d", "D",
+            "im", "Im", "IM",
             "?", "explain", "why", "simplify", "summarize", "summarise",
             "summary", "define", "definition", "diagram", "graph", "draw", "map",
             "mindmap", "image", "icon", "visual", "scene", "eli5"
@@ -838,13 +919,16 @@ struct GestureInterpreter {
                 "defibe", "definee", "fine", "meaning", "mean"
             ]),
             ("diagram", [
-                "diagram", "diagran", "diagrm", "diagam", "drawdiagram",
-                "draw", "drow", "drw", "graph", "graf", "grph", "map",
+                "diagram", "diagran", "diagrm", "diagam", "diagr", "diagm",
+                "digram", "digrm", "dagram", "diaram", "diaqram",
+                "graph", "graf", "grph", "map",
                 "mapp", "mindmap", "diag"
             ]),
-            ("image", [
-                "image", "img", "imge", "imgae", "icon", "ikon", "visual",
-                "scene", "picture", "pic", "illustration", "illust", "art"
+            ("draw", [
+                "draw", "drawimage", "drawpicture", "drow", "drw", "drau",
+                "craw", "cras", "daw", "image", "img", "imge", "imgae",
+                "icon", "ikon", "visual", "scene", "picture", "pic",
+                "illustration", "illust", "art"
             ])
         ]
     }
@@ -857,7 +941,7 @@ struct GestureInterpreter {
         switch command {
         case "explain", "why":
             return 0.18
-        case "diagram", "image", "summarize", "simplify", "define":
+        case "diagram", "draw", "image", "summarize", "simplify", "define":
             return 0.18
         default:
             return 0.25
@@ -902,8 +986,13 @@ struct GestureInterpreter {
               groupBounds.height <= 180,
               groupBounds.width >= 3,
               groupBounds.width <= 170,
-              groupBounds.height > groupBounds.width * 0.2,
+              groupBounds.height > groupBounds.width * 0.38,
               group.strokes.count <= 5 else {
+            return false
+        }
+
+        let groupAspectRatio = groupBounds.width / max(groupBounds.height, 1)
+        if groupBounds.width > 95 && groupAspectRatio > 1.15 {
             return false
         }
 
@@ -945,8 +1034,17 @@ struct GestureInterpreter {
                     strokeBounds.height < max(24, groupBounds.height * 0.45)
             }
 
-        return mainBounds.height > 10 &&
-            (hasDot || hasSeparatedMark || isHookLike || isLooseQuestionMark || isCheckLikeQuestionMark)
+        if hasDot || hasSeparatedMark {
+            return mainBounds.height > 10 &&
+                mainAspectRatio < 2.4 &&
+                groupAspectRatio < 2.2 &&
+                (isHookLike || isLooseQuestionMark || isCheckLikeQuestionMark)
+        }
+
+        return group.strokes.count <= 2 &&
+            groupAspectRatio < 1.05 &&
+            mainBounds.height > 18 &&
+            (isHookLike || isLooseQuestionMark || isCheckLikeQuestionMark)
     }
 
     private func isUnderline(points: [CGPoint], bounds: CGRect) -> Bool {
@@ -971,12 +1069,16 @@ struct GestureInterpreter {
         let aspectRatio = bounds.width / max(bounds.height, 1)
         let distance = distanceBetweenFirstAndLastPoint(points)
         let maxDimension = max(bounds.width, bounds.height)
+        let minDimension = min(bounds.width, bounds.height)
+        let strokeLength = pathLength(points)
+        let closureLimit = maxDimension > 120 ? maxDimension * 0.68 : maxDimension * 0.48
 
-        return bounds.width > 30 &&
-            bounds.height > 30 &&
-            aspectRatio > 0.7 &&
-            aspectRatio < 1.35 &&
-            distance < maxDimension * 0.35
+        return maxDimension > 70 &&
+            minDimension > 36 &&
+            aspectRatio > 0.25 &&
+            aspectRatio < 4.0 &&
+            distance < closureLimit &&
+            strokeLength > bounds.perimeter * 0.45
     }
 
     private func bounds(for points: [CGPoint]) -> CGRect {

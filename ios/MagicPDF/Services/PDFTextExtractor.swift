@@ -1,5 +1,6 @@
 import Foundation
 import PDFKit
+import UIKit
 
 struct PDFTextExtractor {
     func selectionContext(pdfView: PDFView, command: PencilCommand) -> PDFSelectionContext? {
@@ -15,12 +16,15 @@ struct PDFTextExtractor {
         let expandedRect = selection.bounds
         let selectedText = selection.text
         let pageText = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let selectionImage = renderSelectionImage(on: page, pageBounds: expandedRect)
 
         return PDFSelectionContext(
             pageIndex: pageIndex,
             pageBounds: expandedRect,
             selectedText: selectedText,
-            pageText: pageText
+            pageText: pageText,
+            selectionImageMimeType: selectionImage?.mimeType,
+            selectionImageBase64: selectionImage?.base64
         )
     }
 
@@ -69,6 +73,55 @@ struct PDFTextExtractor {
             return [pageRect.insetBy(dx: -12, dy: -10)]
         }
     }
+
+    private func renderSelectionImage(on page: PDFPage, pageBounds: CGRect) -> (mimeType: String, base64: String)? {
+        let pageBox = page.bounds(for: .cropBox)
+        let initialCropBounds = pageBounds
+            .intersection(pageBox)
+
+        guard !initialCropBounds.isNull,
+              !initialCropBounds.isEmpty else {
+            return nil
+        }
+
+        let cropBounds = initialCropBounds
+            .insetBy(dx: -8, dy: -8)
+            .intersection(pageBox)
+
+        guard !cropBounds.isNull,
+              !cropBounds.isEmpty,
+              cropBounds.width > 4,
+              cropBounds.height > 4 else {
+            return nil
+        }
+
+        let maximumDimension: CGFloat = 1400
+        let scale = min(3, max(1, maximumDimension / max(cropBounds.width, cropBounds.height)))
+        let imageSize = CGSize(width: cropBounds.width * scale, height: cropBounds.height * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+
+        let renderer = UIGraphicsImageRenderer(size: imageSize, format: format)
+        let image = renderer.image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: imageSize))
+
+            let cgContext = context.cgContext
+            cgContext.saveGState()
+            cgContext.translateBy(x: 0, y: imageSize.height)
+            cgContext.scaleBy(x: scale, y: -scale)
+            cgContext.translateBy(x: -cropBounds.minX, y: -cropBounds.minY)
+            page.draw(with: .cropBox, to: cgContext)
+            cgContext.restoreGState()
+        }
+
+        guard let data = image.jpegData(compressionQuality: 0.82) else {
+            return nil
+        }
+
+        return ("image/jpeg", data.base64EncodedString())
+    }
 }
 
 struct PDFSelectionContext: Hashable {
@@ -76,4 +129,6 @@ struct PDFSelectionContext: Hashable {
     var pageBounds: CGRect
     var selectedText: String
     var pageText: String
+    var selectionImageMimeType: String?
+    var selectionImageBase64: String?
 }

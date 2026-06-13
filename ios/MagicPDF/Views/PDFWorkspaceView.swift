@@ -1,5 +1,6 @@
 import PDFKit
 import SwiftUI
+import UIKit
 import WebKit
 
 struct PDFWorkspaceView: View {
@@ -7,6 +8,9 @@ struct PDFWorkspaceView: View {
     @ObservedObject var workspace: WorkspaceDocument
     let api: MagicPDFAPI
     @State private var interactionMode: WorkspaceInteractionMode = .navigate
+    @State private var penStyle = PenStyle.defaultValue
+    @State private var undoInkRequestID = 0
+    @State private var clearInkRequestID = 0
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -14,47 +18,61 @@ struct PDFWorkspaceView: View {
                 pdfURL: pdfURL,
                 workspace: workspace,
                 api: api,
-                interactionMode: interactionMode
+                interactionMode: interactionMode,
+                penStyle: penStyle,
+                undoInkRequestID: undoInkRequestID,
+                clearInkRequestID: clearInkRequestID
             )
             .ignoresSafeArea(edges: .bottom)
 
-            if workspace.isProcessingCommand {
-                ProgressView("Reading mark")
-                    .padding(12)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-                    .padding()
-            }
-
-            if let lastError = workspace.lastError {
-                HStack(alignment: .top, spacing: 10) {
-                    Text(lastError)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-
-                    Button {
-                        workspace.lastError = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .semibold))
+            if !workspace.readingMarks.isEmpty || workspace.lastError != nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(workspace.readingMarks) { mark in
+                        ReadingMarkToast(mark: mark)
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
+
+                    if let lastError = workspace.lastError {
+                        HStack(alignment: .top, spacing: 10) {
+                            Text(lastError)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+
+                            Button {
+                                workspace.lastError = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                        }
+                        .padding(12)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                        .frame(maxWidth: 380, alignment: .leading)
+                    }
                 }
-                .padding(12)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
                 .padding()
-                .frame(maxWidth: 380, alignment: .leading)
+                .zIndex(2)
             }
 
             VStack {
                 Spacer()
-                HStack(spacing: 8) {
-                    modeButton(.navigate, systemImage: "hand.draw")
-                    modeButton(.draw, systemImage: "pencil.tip")
-                    modeButton(.image, systemImage: "photo.badge.plus")
+                VStack(alignment: .trailing, spacing: 8) {
+                    if interactionMode == .draw {
+                        PenStyleControls(
+                            penStyle: $penStyle,
+                            undo: { undoInkRequestID += 1 },
+                            clear: { clearInkRequestID += 1 }
+                        )
+                    }
+
+                    HStack(spacing: 8) {
+                        modeButton(.navigate, systemImage: "hand.draw")
+                        modeButton(.draw, systemImage: "pencil.tip")
+                    }
+                    .padding(8)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
                 }
-                .padding(8)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
                 .padding()
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -79,11 +97,174 @@ struct PDFWorkspaceView: View {
     }
 }
 
+struct PenStyle: Equatable {
+    var color: PenColor
+    var lineWidth: CGFloat
+
+    static let defaultValue = PenStyle(color: .blue, lineWidth: 3)
+}
+
+enum PenColor: String, CaseIterable, Identifiable {
+    case black
+    case blue
+    case red
+    case green
+    case yellow
+
+    var id: String { rawValue }
+
+    var color: Color {
+        switch self {
+        case .black:
+            return .black
+        case .blue:
+            return .blue
+        case .red:
+            return .red
+        case .green:
+            return .green
+        case .yellow:
+            return .yellow
+        }
+    }
+
+    var uiColor: UIColor {
+        switch self {
+        case .black:
+            return .label
+        case .blue:
+            return .systemBlue
+        case .red:
+            return .systemRed
+        case .green:
+            return .systemGreen
+        case .yellow:
+            return .systemYellow
+        }
+    }
+
+    var accessibilityLabel: String {
+        rawValue.capitalized
+    }
+}
+
+private struct PenStyleControls: View {
+    @Binding var penStyle: PenStyle
+    let undo: () -> Void
+    let clear: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                ForEach(PenColor.allCases) { color in
+                    Button {
+                        penStyle.color = color
+                    } label: {
+                        Circle()
+                            .fill(color.color)
+                            .frame(width: 22, height: 22)
+                            .overlay(
+                                Circle()
+                                    .stroke(penStyle.color == color ? Color.primary : Color.clear, lineWidth: 2)
+                            )
+                            .padding(3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(color.accessibilityLabel) pen")
+                }
+            }
+
+            Slider(value: $penStyle.lineWidth, in: 1...12, step: 1)
+                .frame(width: 120)
+                .accessibilityLabel("Pen width")
+
+            Button(action: undo) {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 34, height: 30)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Undo last pen stroke")
+
+            Button(action: clear) {
+                Image(systemName: "trash")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 34, height: 30)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.red)
+            .accessibilityLabel("Clear pen strokes")
+        }
+        .padding(8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct ReadingMarkToast: View {
+    let mark: ReadingMark
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Reading mark")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                Text(commandLabel(for: mark.commandText))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 4)
+        .frame(maxWidth: 220, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Reading mark, \(commandLabel(for: mark.commandText))")
+    }
+
+    private func commandLabel(for commandText: String) -> String {
+        switch commandText {
+        case "explain":
+            return "Explain"
+        case "why":
+            return "Why"
+        case "simplify":
+            return "Simplify"
+        case "summarize":
+            return "Summarize"
+        case "define":
+            return "Define"
+        case "diagram":
+            return "Diagram"
+        case "draw":
+            return "Draw"
+        case "image":
+            return "Image"
+        default:
+            return commandText
+                .replacingOccurrences(of: "_", with: " ")
+                .capitalized
+        }
+    }
+}
+
 struct PDFWorkspaceRepresentable: UIViewRepresentable {
     let pdfURL: URL
     @ObservedObject var workspace: WorkspaceDocument
     let api: MagicPDFAPI
     let interactionMode: WorkspaceInteractionMode
+    let penStyle: PenStyle
+    let undoInkRequestID: Int
+    let clearInkRequestID: Int
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
     func makeUIView(context: Context) -> PDFWorkspaceContainerView {
         let view = PDFWorkspaceContainerView()
@@ -101,17 +282,34 @@ struct PDFWorkspaceRepresentable: UIViewRepresentable {
         }
         view.loadPDF(url: pdfURL)
         view.setInteractionMode(interactionMode)
+        view.setPenStyle(penStyle)
         return view
     }
 
     func updateUIView(_ uiView: PDFWorkspaceContainerView, context: Context) {
         uiView.loadPDF(url: pdfURL)
         uiView.setInteractionMode(interactionMode)
+        uiView.setPenStyle(penStyle)
         uiView.render(objects: workspace.objects)
+
+        if context.coordinator.lastUndoInkRequestID != undoInkRequestID {
+            context.coordinator.lastUndoInkRequestID = undoInkRequestID
+            uiView.undoLastInkAnnotation()
+        }
+
+        if context.coordinator.lastClearInkRequestID != clearInkRequestID {
+            context.coordinator.lastClearInkRequestID = clearInkRequestID
+            uiView.clearInkAnnotations()
+        }
     }
 
     @MainActor
     private func handle(command: PencilCommand, pdfView: PDFView) async {
+        let readingMarkID = workspace.beginReadingMark(commandText: command.commandText)
+        defer {
+            workspace.endReadingMark(id: readingMarkID)
+        }
+
         let extractor = PDFTextExtractor()
         guard let context = extractor.selectionContext(pdfView: pdfView, command: command) else {
             print("[MagicPDF] command \(command.gestureType.rawValue) could not be mapped to a PDF page")
@@ -122,7 +320,8 @@ struct PDFWorkspaceRepresentable: UIViewRepresentable {
         print("[MagicPDF] command \(command.gestureType.rawValue) selectedTextLength=\(context.selectedText.count)")
 
         let trimmedSelectedText = context.selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedSelectedText.isEmpty || command.commandText == "image" else {
+        let hasSelectionImage = !(context.selectionImageBase64?.isEmpty ?? true)
+        guard !trimmedSelectedText.isEmpty || hasSelectionImage || command.commandText == "image" || command.commandText == "draw" else {
             print("[MagicPDF] command \(command.gestureType.rawValue) ignored because no PDF text was selected")
             if !workspace.isProcessingCommand {
                 workspace.lastError = nil
@@ -136,7 +335,7 @@ struct PDFWorkspaceRepresentable: UIViewRepresentable {
         }
         workspace.lastError = nil
 
-        let requestSelectedText = trimmedSelectedText.isEmpty && command.commandText == "image"
+        let requestSelectedText = trimmedSelectedText.isEmpty && (command.commandText == "image" || command.commandText == "draw")
             ? "Marked PDF section"
             : context.selectedText
 
@@ -145,17 +344,19 @@ struct PDFWorkspaceRepresentable: UIViewRepresentable {
             commandText: command.commandText,
             pageIndex: context.pageIndex,
             selectedText: requestSelectedText,
-            pageText: context.pageText
+            pageText: context.pageText,
+            selectionImageMimeType: context.selectionImageMimeType,
+            selectionImageBase64: context.selectionImageBase64
+        )
+
+        let anchor = PDFAnchor(
+            pageIndex: context.pageIndex,
+            pageBounds: CodableCGRect(context.pageBounds),
+            selectedText: requestSelectedText
         )
 
         do {
-            let anchor = PDFAnchor(
-                pageIndex: context.pageIndex,
-                pageBounds: CodableCGRect(context.pageBounds),
-                selectedText: requestSelectedText
-            )
-
-            if command.commandText == "image" {
+            if command.commandText == "image" || command.commandText == "draw" {
                 let response = try await api.image(request)
                 workspace.addObject(
                     WorkspaceObject(
@@ -204,12 +405,16 @@ struct PDFWorkspaceRepresentable: UIViewRepresentable {
         }
 
     }
+
+    final class Coordinator {
+        var lastUndoInkRequestID = 0
+        var lastClearInkRequestID = 0
+    }
 }
 
 enum WorkspaceInteractionMode {
     case navigate
     case draw
-    case image
 
     var accessibilityLabel: String {
         switch self {
@@ -217,8 +422,6 @@ enum WorkspaceInteractionMode {
             return "Navigate PDF"
         case .draw:
             return "Draw on PDF"
-        case .image:
-            return "Create image from circled PDF section"
         }
     }
 }
@@ -226,6 +429,7 @@ enum WorkspaceInteractionMode {
 final class PDFWorkspaceContainerView: UIView {
     let pdfView = PDFView()
     private let drawingOverlay = PDFDrawingOverlayView()
+    private let commandInputView = ScribbleCommandInputView()
     private let pencilDrawingRecognizer = PencilDrawingGestureRecognizer()
     private let interpreter = GestureInterpreter()
     private var interactionMode: WorkspaceInteractionMode = .navigate
@@ -241,6 +445,11 @@ final class PDFWorkspaceContainerView: UIView {
     private var commandWorkItem: DispatchWorkItem?
     private var commandTask: Task<Void, Never>?
     private var pendingStrokeBatch: [[CGPoint]] = []
+    private var recentTargetCommands: [CachedTargetCommand] = []
+    private var pendingScribbleTarget: PencilCommand?
+    private var scribbleSubmitWorkItem: DispatchWorkItem?
+    private var penStyle = PenStyle.defaultValue
+    private var addedInkAnnotations: [(page: PDFPage, annotation: PDFAnnotation)] = []
 
     var onCommand: ((PencilCommand, PDFView) -> Void)?
     var onNonCommandDrawing: (() -> Void)?
@@ -261,12 +470,14 @@ final class PDFWorkspaceContainerView: UIView {
         drawingOverlay.frame = bounds
         observePDFScrollViewIfNeeded()
         positionAllObjects()
+        keepCommandInputVisible()
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
         scrollViewContentOffsetObservation?.invalidate()
         scrollViewBoundsObservation?.invalidate()
+        scribbleSubmitWorkItem?.cancel()
     }
 
     func loadPDF(url: URL) {
@@ -281,7 +492,12 @@ final class PDFWorkspaceContainerView: UIView {
         saveWorkItem?.cancel()
         commandWorkItem?.cancel()
         commandTask?.cancel()
+        scribbleSubmitWorkItem?.cancel()
         pendingStrokeBatch.removeAll()
+        recentTargetCommands.removeAll()
+        pendingScribbleTarget = nil
+        addedInkAnnotations.removeAll()
+        commandInputView.dismiss()
         observePDFScrollViewIfNeeded()
         positionAllObjects()
     }
@@ -297,15 +513,57 @@ final class PDFWorkspaceContainerView: UIView {
         case .navigate:
             drawingOverlay.isUserInteractionEnabled = false
             pencilDrawingRecognizer.isEnabled = true
-        case .draw, .image:
+        case .draw:
             drawingOverlay.isUserInteractionEnabled = true
             pencilDrawingRecognizer.isEnabled = false
         }
     }
 
+    func setPenStyle(_ style: PenStyle) {
+        guard penStyle != style else {
+            return
+        }
+
+        penStyle = style
+        drawingOverlay.penStyle = style
+    }
+
+    func undoLastInkAnnotation() {
+        clearPendingStrokeInterpretation()
+
+        if let lastAnnotation = addedInkAnnotations.popLast() {
+            lastAnnotation.page.removeAnnotation(lastAnnotation.annotation)
+            schedulePDFSave()
+            return
+        }
+
+        guard let lastAnnotation = inkAnnotations().last else {
+            return
+        }
+
+        lastAnnotation.page.removeAnnotation(lastAnnotation.annotation)
+        schedulePDFSave()
+    }
+
+    func clearInkAnnotations() {
+        clearPendingStrokeInterpretation()
+
+        let annotations = inkAnnotations()
+        guard !annotations.isEmpty else {
+            return
+        }
+
+        for annotation in annotations {
+            annotation.page.removeAnnotation(annotation.annotation)
+        }
+        addedInkAnnotations.removeAll()
+        schedulePDFSave()
+    }
+
     func render(objects: [WorkspaceObject]) {
         let existingIDs = Set(objectViews.keys)
         let incomingIDs = Set(objects.map(\.id))
+        let previousRenderedObjects = renderedObjects
         renderedObjects = Dictionary(uniqueKeysWithValues: objects.map { ($0.id, $0) })
 
         for id in existingIDs.subtracting(incomingIDs) {
@@ -316,6 +574,14 @@ final class PDFWorkspaceContainerView: UIView {
         }
 
         for object in objects {
+            if let renderedObject = previousRenderedObjects[object.id],
+               renderedObject != object {
+                objectViews[object.id]?.removeFromSuperview()
+                objectViews[object.id] = nil
+                objectPageRects[object.id] = nil
+                objectLogicalSizes[object.id] = nil
+            }
+
             if objectViews[object.id] == nil {
                 let card = WorkspaceCardView(object: object)
                 card.onDragDelta = { [weak self] delta in
@@ -378,6 +644,7 @@ final class PDFWorkspaceContainerView: UIView {
         drawingOverlay.isOpaque = false
         drawingOverlay.isUserInteractionEnabled = false
         drawingOverlay.pdfView = pdfView
+        drawingOverlay.penStyle = penStyle
         drawingOverlay.onStrokeStarted = { [weak self] in
             self?.saveWorkItem?.cancel()
             self?.commandWorkItem?.cancel()
@@ -389,10 +656,25 @@ final class PDFWorkspaceContainerView: UIView {
             }
 
             schedulePDFSave()
+            if let committedAnnotation = drawingOverlay.lastCommittedAnnotation {
+                addedInkAnnotations.append(committedAnnotation)
+            }
             pendingStrokeBatch.append(strokePoints)
             scheduleBatchInterpretation()
         }
         addSubview(drawingOverlay)
+
+        commandInputView.onTextChanged = { [weak self] text in
+            self?.scheduleScribbleCommandSubmit(text)
+        }
+        commandInputView.onSubmit = { [weak self] text in
+            self?.submitScribbleCommand(text)
+        }
+        commandInputView.onDismiss = { [weak self] in
+            self?.clearScribbleCommand()
+        }
+        addSubview(commandInputView)
+        commandInputView.dismiss()
     }
 
     @objc private func pdfViewLayoutDidChange() {
@@ -436,6 +718,7 @@ final class PDFWorkspaceContainerView: UIView {
         for (id, object) in renderedObjects {
             position(view: objectViews[id], for: object)
         }
+        bringSubviewToFront(commandInputView)
     }
 
     private func position(view: UIView?, for object: WorkspaceObject) {
@@ -582,6 +865,39 @@ final class PDFWorkspaceContainerView: UIView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: workItem)
     }
 
+    private func clearPendingStrokeInterpretation() {
+        commandWorkItem?.cancel()
+        commandTask?.cancel()
+        scribbleSubmitWorkItem?.cancel()
+        pendingStrokeBatch.removeAll()
+        recentTargetCommands.removeAll()
+        pendingScribbleTarget = nil
+        commandInputView.dismiss()
+    }
+
+    private func inkAnnotations() -> [(page: PDFPage, annotation: PDFAnnotation)] {
+        guard let document = pdfView.document else {
+            return []
+        }
+
+        var annotations: [(page: PDFPage, annotation: PDFAnnotation)] = []
+        for pageIndex in 0..<document.pageCount {
+            guard let page = document.page(at: pageIndex) else {
+                continue
+            }
+
+            annotations.append(contentsOf: page.annotations
+                .filter(isInkAnnotation)
+                .map { (page: page, annotation: $0) })
+        }
+
+        return annotations
+    }
+
+    private func isInkAnnotation(_ annotation: PDFAnnotation) -> Bool {
+        annotation.type == PDFAnnotationSubtype.ink.rawValue || annotation.type == "Ink"
+    }
+
     private func scheduleBatchInterpretation() {
         commandWorkItem?.cancel()
         commandTask?.cancel()
@@ -595,9 +911,20 @@ final class PDFWorkspaceContainerView: UIView {
             pendingStrokeBatch.removeAll()
             let canvasBounds = bounds
             let interpreter = interpreter
+            let targetCommands = interpreter.interpretBatchCommands(strokes: strokes, canvasBounds: canvasBounds)
+            cacheTargetCommands(targetCommands)
+            pruneRecentTargetCommands()
+            if let targetCommand = targetCommands.last {
+                showScribbleCommandInput(for: targetCommand)
+            }
+            let additionalTargets = recentTargetCommands.map(\.command)
 
             commandTask = Task.detached { [weak self] in
-                let commands = await interpreter.interpretIntentCommands(strokes: strokes, canvasBounds: canvasBounds)
+                let commands = await interpreter.interpretIntentCommands(
+                    strokes: strokes,
+                    canvasBounds: canvasBounds,
+                    additionalTargets: additionalTargets
+                )
 
                 await MainActor.run { [weak self] in
                     guard let self,
@@ -606,17 +933,22 @@ final class PDFWorkspaceContainerView: UIView {
                     }
 
                     guard !commands.isEmpty else {
-                        print("[MagicPDF] stroke batch ignored strokes=\(strokes.count)")
+                        if targetCommands.isEmpty {
+                            print("[MagicPDF] stroke batch ignored strokes=\(strokes.count) cachedTargets=\(recentTargetCommands.count)")
+                        } else {
+                            print("[MagicPDF] stroke batch cached targets=\(targetCommands.count) strokes=\(strokes.count) totalCachedTargets=\(recentTargetCommands.count)")
+                        }
                         onNonCommandDrawing?()
                         return
                     }
 
                     print("[MagicPDF] stroke batch commands=\(commands.count) strokes=\(strokes.count)")
                     for command in commands {
-                        let routedCommand = command.routed(for: interactionMode)
-                        print("[MagicPDF] stroke batch command=\(routedCommand.gestureType.rawValue) handwrittenCommand=\(routedCommand.commandText) bounds=\(routedCommand.viewBounds)")
-                        onCommand?(routedCommand, pdfView)
+                        print("[MagicPDF] stroke batch command=\(command.gestureType.rawValue) handwrittenCommand=\(command.commandText) bounds=\(command.viewBounds)")
+                        onCommand?(command, pdfView)
                     }
+                    removeUsedRecentTargets(for: commands)
+                    clearScribbleCommand()
                 }
             }
         }
@@ -624,12 +956,221 @@ final class PDFWorkspaceContainerView: UIView {
         commandWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: workItem)
     }
+
+    private func showScribbleCommandInput(for target: PencilCommand) {
+        pendingScribbleTarget = target
+        scribbleSubmitWorkItem?.cancel()
+        commandInputView.present()
+        positionCommandInput(near: target.viewBounds)
+        bringSubviewToFront(commandInputView)
+    }
+
+    private func keepCommandInputVisible() {
+        guard let target = pendingScribbleTarget,
+              !commandInputView.isHidden else {
+            return
+        }
+
+        positionCommandInput(near: target.viewBounds)
+    }
+
+    private func positionCommandInput(near targetBounds: CGRect) {
+        let inputSize = CGSize(width: 300, height: 96)
+        let margin: CGFloat = 12
+        var origin = CGPoint(
+            x: targetBounds.maxX + margin,
+            y: targetBounds.minY - inputSize.height - 8
+        )
+
+        if origin.x + inputSize.width > bounds.maxX - margin {
+            origin.x = targetBounds.minX - inputSize.width - margin
+        }
+        if origin.x < bounds.minX + margin {
+            origin.x = min(max(targetBounds.midX - inputSize.width / 2, bounds.minX + margin), bounds.maxX - inputSize.width - margin)
+        }
+        if origin.y < bounds.minY + margin {
+            origin.y = targetBounds.maxY + margin
+        }
+        if origin.y + inputSize.height > bounds.maxY - margin {
+            origin.y = max(bounds.minY + margin, bounds.maxY - inputSize.height - margin)
+        }
+
+        commandInputView.frame = CGRect(origin: origin, size: inputSize)
+    }
+
+    private func scheduleScribbleCommandSubmit(_ text: String) {
+        scribbleSubmitWorkItem?.cancel()
+
+        guard interpreter.normalizedCommandText(from: text) != nil else {
+            return
+        }
+
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.submitScribbleCommand(text)
+        }
+        scribbleSubmitWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: workItem)
+    }
+
+    private func submitScribbleCommand(_ text: String) {
+        scribbleSubmitWorkItem?.cancel()
+
+        guard let target = pendingScribbleTarget,
+              let commandText = interpreter.normalizedCommandText(from: text) else {
+            return
+        }
+
+        let command = PencilCommand(
+            gestureType: target.gestureType,
+            commandText: commandText,
+            viewBounds: target.viewBounds
+        )
+        print("[MagicPDF] scribble command=\(command.commandText) raw=\(text) bounds=\(command.viewBounds)")
+        onCommand?(command, pdfView)
+        removeUsedRecentTargets(for: [command])
+        clearScribbleCommand()
+    }
+
+    private func clearScribbleCommand() {
+        scribbleSubmitWorkItem?.cancel()
+        pendingScribbleTarget = nil
+        commandInputView.dismiss()
+    }
+
+    private func cacheTargetCommands(_ commands: [PencilCommand]) {
+        let targets = commands.filter { command in
+            command.gestureType == .underline || command.gestureType == .circle
+        }
+
+        guard !targets.isEmpty else {
+            return
+        }
+
+        let now = Date()
+        for target in targets {
+            let alreadyCached = recentTargetCommands.contains { cached in
+                cached.command.gestureType == target.gestureType &&
+                    rectsAreNear(cached.command.viewBounds, target.viewBounds, tolerance: 22)
+            }
+
+            if !alreadyCached {
+                recentTargetCommands.append(CachedTargetCommand(command: target, createdAt: now))
+            }
+        }
+    }
+
+    private func pruneRecentTargetCommands() {
+        let cutoff = Date().addingTimeInterval(-8)
+        recentTargetCommands.removeAll { $0.createdAt < cutoff }
+    }
+
+    private func removeUsedRecentTargets(for commands: [PencilCommand]) {
+        recentTargetCommands.removeAll { cached in
+            commands.contains { command in
+                command.gestureType == cached.command.gestureType &&
+                    rectsAreNear(command.viewBounds, cached.command.viewBounds, tolerance: 30)
+            }
+        }
+    }
+
+    private func rectsAreNear(_ first: CGRect, _ second: CGRect, tolerance: CGFloat) -> Bool {
+        if first.insetBy(dx: -tolerance, dy: -tolerance).intersects(second) {
+            return true
+        }
+
+        return abs(first.midX - second.midX) <= tolerance &&
+            abs(first.midY - second.midY) <= tolerance &&
+            abs(first.width - second.width) <= tolerance * 2 &&
+            abs(first.height - second.height) <= tolerance * 2
+    }
+}
+
+private struct CachedTargetCommand {
+    var command: PencilCommand
+    var createdAt: Date
+}
+
+private final class ScribbleCommandInputView: UIView, UITextFieldDelegate {
+    var onTextChanged: ((String) -> Void)?
+    var onSubmit: ((String) -> Void)?
+    var onDismiss: (() -> Void)?
+
+    private let textField = UITextField()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    func present() {
+        textField.text = nil
+        isHidden = false
+        alpha = 1
+    }
+
+    func dismiss() {
+        textField.resignFirstResponder()
+        textField.text = nil
+        isHidden = true
+        alpha = 0
+    }
+
+    private func configure() {
+        isHidden = true
+        alpha = 0
+        backgroundColor = .clear
+
+        textField.translatesAutoresizingMaskIntoConstraints = false
+        textField.borderStyle = .none
+        textField.placeholder = nil
+        textField.backgroundColor = .clear
+        textField.font = .preferredFont(forTextStyle: .body)
+        textField.adjustsFontForContentSizeCategory = true
+        textField.autocorrectionType = .yes
+        textField.autocapitalizationType = .none
+        textField.returnKeyType = .done
+        textField.clearButtonMode = .never
+        textField.textColor = .clear
+        textField.tintColor = .clear
+        textField.inputView = UIView(frame: .zero)
+        textField.inputAccessoryView = UIView(frame: .zero)
+        textField.delegate = self
+        textField.addTarget(self, action: #selector(textDidChange), for: .editingChanged)
+        addSubview(textField)
+
+        NSLayoutConstraint.activate([
+            textField.leadingAnchor.constraint(equalTo: leadingAnchor),
+            textField.trailingAnchor.constraint(equalTo: trailingAnchor),
+            textField.topAnchor.constraint(equalTo: topAnchor),
+            textField.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+    }
+
+    @objc private func textDidChange() {
+        onTextChanged?(textField.text ?? "")
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        onSubmit?(textField.text ?? "")
+        return true
+    }
 }
 
 private final class PDFDrawingOverlayView: UIView {
     weak var pdfView: PDFView?
     var onStrokeStarted: (() -> Void)?
     var onStrokeFinished: (([CGPoint]) -> Void)?
+    var penStyle = PenStyle.defaultValue {
+        didSet {
+            applyPenStyleToPreview()
+        }
+    }
+    private(set) var lastCommittedAnnotation: (page: PDFPage, annotation: PDFAnnotation)?
 
     private let previewLayer = CAShapeLayer()
     private var activePage: PDFPage?
@@ -729,12 +1270,19 @@ private final class PDFDrawingOverlayView: UIView {
 
     private func configurePreviewLayer() {
         previewLayer.fillColor = UIColor.clear.cgColor
-        previewLayer.strokeColor = UIColor.systemBlue.cgColor
-        previewLayer.lineWidth = 3
         previewLayer.lineCap = .round
         previewLayer.lineJoin = .round
         previewLayer.contentsScale = UIScreen.main.scale
         layer.addSublayer(previewLayer)
+        applyPenStyleToPreview()
+    }
+
+    private func applyPenStyleToPreview() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        previewLayer.strokeColor = penStyle.color.uiColor.cgColor
+        previewLayer.lineWidth = penStyle.lineWidth
+        CATransaction.commit()
     }
 
     private func updatePreviewLayer() {
@@ -895,12 +1443,14 @@ private final class PDFDrawingOverlayView: UIView {
             withProperties: nil
         )
         let border = PDFBorder()
-        border.lineWidth = 3
+        border.lineWidth = penStyle.lineWidth
         annotation.border = border
-        annotation.color = .systemBlue
+        annotation.color = penStyle.color.uiColor
+        annotation.contents = "MagicPDFPenStroke"
         annotation.add(pagePath.copy() as! UIBezierPath)
 
         page.addAnnotation(annotation)
+        lastCommittedAnnotation = (page: page, annotation: annotation)
     }
 
     private func finishStroke() {
@@ -913,6 +1463,7 @@ private final class PDFDrawingOverlayView: UIView {
 
         rebuildStrokePaths()
         let completedStroke = renderedStrokePoints()
+        lastCommittedAnnotation = nil
         addFinalAnnotation()
         resetStrokeState(clearPreview: false)
         clearPreviewAfterPDFCommit()
@@ -999,6 +1550,8 @@ private final class WorkspaceCardView: UIView {
             return CGSize(width: 380, height: 300)
         case .diagram:
             return CGSize(width: 360, height: 280)
+        case .loading:
+            return CGSize(width: 260, height: 126)
         case .explanationCard, .widget:
             return baseSize
         }
@@ -1008,6 +1561,7 @@ private final class WorkspaceCardView: UIView {
     private let bodyScrollView = UIScrollView()
     private let bodyStack = UIStackView()
     private let bodyLabel = UILabel()
+    private let loadingIndicator = UIActivityIndicatorView(style: .medium)
     private let dragHandle = UIImageView(image: UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right"))
     private let resizeHandle = UIImageView(image: UIImage(systemName: "arrow.down.right.and.arrow.up.left"))
     private var stackLeadingConstraint: NSLayoutConstraint?
@@ -1104,6 +1658,17 @@ private final class WorkspaceCardView: UIView {
         bodyLabel.text = object.body
         bodyLabel.isHidden = false
 
+        if object.kind == .loading {
+            loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
+            loadingIndicator.hidesWhenStopped = true
+            loadingIndicator.startAnimating()
+            bodyStack.insertArrangedSubview(loadingIndicator, at: 0)
+            bodyStack.alignment = .leading
+            dragHandle.isHidden = true
+            resizeHandle.isHidden = true
+            return
+        }
+
         guard (object.kind == .diagram || object.kind == .image),
               let imageDataURL = object.metadata["imageDataURL"],
               !imageDataURL.isEmpty else {
@@ -1186,19 +1751,5 @@ private final class WorkspaceCardView: UIView {
         super.didMoveToSuperview()
         bounds = CGRect(origin: .zero, size: Self.baseSize)
         applyPrintedScale(1)
-    }
-}
-
-private extension PencilCommand {
-    func routed(for mode: WorkspaceInteractionMode) -> PencilCommand {
-        guard mode == .image, gestureType == .circle else {
-            return self
-        }
-
-        return PencilCommand(
-            gestureType: gestureType,
-            commandText: "image",
-            viewBounds: viewBounds
-        )
     }
 }

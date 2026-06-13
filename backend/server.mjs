@@ -2,6 +2,7 @@ import http from "node:http";
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { createLinkupAlignmentTestClient } from "./integrations/linkupAlignmentTest.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 loadEnv(join(__dirname, ".env"));
@@ -9,7 +10,10 @@ loadEnv(join(__dirname, ".env"));
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "127.0.0.1";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash";
+const GEMINI_IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || "gemini-3.1-flash-image";
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const LINKUP_ALIGNMENT_TEST_MODE = parseBoolean(process.env.LINKUP_ALIGNMENT_TEST_MODE ?? "true");
+const linkupAlignmentTestClient = createLinkupAlignmentTestClient({ enabled: LINKUP_ALIGNMENT_TEST_MODE });
 
 const server = http.createServer(async (request, response) => {
   try {
@@ -24,8 +28,24 @@ const server = http.createServer(async (request, response) => {
       sendJson(response, 200, {
         ok: true,
         model: GEMINI_MODEL,
-        geminiConfigured: Boolean(GEMINI_API_KEY)
+        imageModel: GEMINI_IMAGE_MODEL,
+        geminiConfigured: Boolean(GEMINI_API_KEY),
+        linkup: linkupAlignmentTestClient.status()
       });
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/linkup/alignment-test/search") {
+      const body = await readJson(request);
+      const result = linkupAlignmentTestClient.search(body.query);
+      sendJson(response, 200, result);
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/linkup/alignment-test/fetch") {
+      const body = await readJson(request);
+      const result = linkupAlignmentTestClient.fetch(body.url);
+      sendJson(response, 200, result);
       return;
     }
 
@@ -71,6 +91,7 @@ server.listen(PORT, HOST, () => {
   console.log(`Magic PDF backend listening on http://${HOST}:${PORT}`);
   console.log(`Gemini model: ${GEMINI_MODEL}`);
   console.log(`Gemini configured: ${Boolean(GEMINI_API_KEY)}`);
+  console.log(`Linkup alignment-test mode: ${LINKUP_ALIGNMENT_TEST_MODE}`);
 });
 
 async function explainSelection(input) {
@@ -90,6 +111,8 @@ async function explainSelection(input) {
   const prompt = [
     "You are the AI layer inside an iPad PDF study workspace.",
     "The user's marked selection is the exact thing they are asking about.",
+    "If a cropped selection image is attached, read any printed, scanned, or handwritten content inside that crop and explain that marked content.",
+    "When selected text and the cropped image disagree, trust the cropped image for what the user marked.",
     "Answer the selected text itself, as if the user pointed at that exact phrase and asked what it means.",
     "Do not turn the answer into a general summary of the page, section, paper, or document.",
     "Use the page context only to resolve names, references, pronouns, or technical terms in the selected text.",
@@ -114,9 +137,10 @@ async function explainSelection(input) {
     `User command: ${input.commandText || "explain"}`,
     `Gesture: ${input.gestureType || "unknown"}`,
     `Page: ${input.pageIndex ?? "unknown"}`,
+    `Cropped selection image attached: ${selectionImagePart(input) ? "yes" : "no"}`,
     "",
     "Selected text, treat this as the user's query:",
-    input.selectedText || "(none)",
+    input.selectedText || "(none; read the cropped selection image if attached)",
     "",
     "Surrounding page context, use only as support:",
     input.pageText || "(none)"
@@ -126,7 +150,8 @@ async function explainSelection(input) {
     return fallbackExplanation(input);
   }
 
-  return generateGeminiJson(prompt, schema);
+  const imagePart = selectionImagePart(input);
+  return generateGeminiJson(prompt, schema, imagePart ? [imagePart] : []);
 }
 
 async function generateDiagram(input) {
@@ -164,16 +189,19 @@ async function generateDiagram(input) {
   };
 
   const prompt = [
-    "Create a compact structured diagram spec for the user's marked PDF content.",
-    "Prefer a flowchart or concept map unless the text is chronological.",
+    "Use the selected PDF text and surrounding page context, then draw a diagram for this marked content.",
+    "Return the diagram as a compact structured diagram spec that the app can render visually.",
+    "The selected text is the primary subject. Use page context only to clarify relationships, terminology, and missing labels.",
+    "Prefer a flowchart or concept map unless the selected content is chronological.",
+    "Keep nodes short and meaningful. Make edges describe the relationship between ideas.",
     "",
-    `User command: ${input.commandText || "draw diagram"}`,
+    `User command: ${input.commandText || "diagram"}; interpret this as: draw a diagram for this.`,
     `Gesture: ${input.gestureType || "circle"}`,
     "",
-    "Selected text:",
+    "Selected text to diagram:",
     input.selectedText || "(none)",
     "",
-    "Page context:",
+    "Surrounding page context:",
     input.pageText || "(none)"
   ].join("\n");
 
@@ -194,66 +222,23 @@ async function generateDiagram(input) {
 }
 
 async function generateImage(input) {
-  const schema = {
-    type: "object",
-    properties: {
-      title: { type: "string" },
-      description: { type: "string" },
-      visualMetaphor: {
-        type: "string",
-        enum: ["landscape", "idea", "document", "data", "process", "network", "security", "education", "abstract"]
-      },
-      primaryObjects: {
-        type: "array",
-        items: { type: "string" }
-      },
-      palette: {
-        type: "array",
-        items: { type: "string" }
-      },
-      styleTags: {
-        type: "array",
-        items: { type: "string" }
-      }
-    },
-    required: ["title", "description", "visualMetaphor", "primaryObjects", "palette", "styleTags"]
-  };
-
-  const prompt = [
-    "Create a compact visual brief for a flat vector icon-style illustration of the user's marked PDF content.",
-    "Do not create photorealistic art. The renderer will draw simple geometric SVG shapes from your brief.",
-    "Choose one visualMetaphor that best communicates the selected content.",
-    "Use essential objects only. Favor universal iconography and simple shapes.",
-    "",
-    "Required visual style:",
-    "- flat design",
-    "- vector graphics",
-    "- minimalism",
-    "- simplified forms",
-    "- limited clean palette: blue, gray, orange, yellow, plus white",
-    "- subtle layering and simple shadows only",
-    "- icon-like composition",
-    "",
-    `User command: ${input.commandText || "image"}`,
-    `Gesture: ${input.gestureType || "circle"}`,
-    "",
-    "Selected text:",
-    input.selectedText || "(none)",
-    "",
-    "Page context:",
-    input.pageText || "(none)"
-  ].join("\n");
+  const selectedText = String(input.selectedText || "").trim();
+  const normalizedSelectedText = selectedText === "Marked PDF section" ? "" : selectedText;
+  const promptText = normalizedSelectedText
+    || String(input.pageText || "").trim()
+    || "Marked PDF section";
+  const prompt = `draw an image reprenting this; be creative:\n${promptText}`;
 
   if (!GEMINI_API_KEY) {
-    return withFlatIconImage(fallbackImageSpec(input));
+    throw new Error("Gemini image generation is not configured. Set GEMINI_API_KEY to generate draw images.");
   }
 
   try {
-    const spec = await generateGeminiJson(prompt, schema);
-    return withFlatIconImage(spec);
+    const imagePart = selectionImagePart(input);
+    return await generateGeminiImage(prompt, input, imagePart ? [imagePart] : []);
   } catch (error) {
-    console.warn("[MagicPDF] image brief generation failed; using fallback", error);
-    return withFlatIconImage(fallbackImageSpec(input));
+    console.warn("[MagicPDF] Gemini image generation failed", error);
+    throw error;
   }
 }
 
@@ -261,11 +246,15 @@ async function interpretCommand(input) {
   const normalized = String(input.commandText || "").trim().toLowerCase();
   const gesture = String(input.gestureType || "").trim().toLowerCase();
 
-  if (normalized.includes("image") || normalized.includes("scene") || normalized.includes("visual") || normalized.includes("icon")) {
+  if (normalized.includes("diagram") || normalized.includes("graph") || normalized.includes("map")) {
+    return { intent: "diagram", confidence: 0.78 };
+  }
+
+  if (normalized.includes("image") || normalized.includes("scene") || normalized.includes("visual") || normalized.includes("icon") || normalized.includes("draw")) {
     return { intent: "image", confidence: 0.72 };
   }
 
-  if (normalized.includes("diagram") || normalized.includes("draw") || normalized.includes("graph") || normalized.includes("map") || gesture === "circle") {
+  if (gesture === "circle") {
     return { intent: "diagram", confidence: 0.78 };
   }
 
@@ -276,7 +265,7 @@ async function interpretCommand(input) {
   return { intent: "explain", confidence: 0.45 };
 }
 
-async function generateGeminiJson(prompt, schema) {
+async function generateGeminiJson(prompt, schema, additionalParts = []) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
   const response = await fetch(endpoint, {
     method: "POST",
@@ -285,7 +274,7 @@ async function generateGeminiJson(prompt, schema) {
       "x-goog-api-key": GEMINI_API_KEY
     },
     body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
+      contents: [{ parts: [{ text: prompt }, ...additionalParts] }],
       generationConfig: {
         responseMimeType: "application/json",
         responseSchema: schema
@@ -305,6 +294,73 @@ async function generateGeminiJson(prompt, schema) {
   }
 
   return JSON.parse(text);
+}
+
+function selectionImagePart(input) {
+  const rawData = String(input?.selectionImageBase64 || "").trim();
+  if (!rawData) {
+    return null;
+  }
+
+  const dataUrlMatch = rawData.match(/^data:([^;,]+);base64,(.+)$/);
+  const mimeType = dataUrlMatch
+    ? dataUrlMatch[1]
+    : String(input?.selectionImageMimeType || "image/jpeg").trim();
+  const data = dataUrlMatch ? dataUrlMatch[2] : rawData;
+
+  if (!mimeType.startsWith("image/") || !data) {
+    return null;
+  }
+
+  return {
+    inlineData: {
+      mimeType,
+      data
+    }
+  };
+}
+
+async function generateGeminiImage(prompt, input, additionalParts = []) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1/models/${GEMINI_IMAGE_MODEL}:generateContent`;
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": GEMINI_API_KEY
+    },
+    body: JSON.stringify({
+      contents: [{
+        parts: [{ text: prompt }, ...additionalParts]
+      }]
+    })
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Gemini image request failed: ${response.status} ${errorText}`);
+  }
+
+  const payload = await response.json();
+  const parts = payload?.candidates?.[0]?.content?.parts ?? [];
+  const imagePart = parts.find((part) => part?.inlineData?.data);
+
+  if (!imagePart) {
+    throw new Error("Gemini image response did not include inline image data");
+  }
+
+  const selected = String(input.selectedText || "Generated study image").trim();
+  const textPart = parts.find((part) => typeof part?.text === "string" && part.text.trim());
+
+  return {
+    title: selected && selected !== "Marked PDF section"
+      ? truncate(selected, 54)
+      : "Generated study image",
+    description: textPart?.text?.trim() || "Gemini generated this image from the marked PDF context.",
+    styleTags: ["Gemini image", "study illustration"],
+    palette: [],
+    imageMimeType: imagePart.inlineData.mimeType || "image/png",
+    imageDataURL: `data:${imagePart.inlineData.mimeType || "image/png"};base64,${imagePart.inlineData.data}`
+  };
 }
 
 function fallbackExplanation(input) {
@@ -729,6 +785,19 @@ function escapeXml(value) {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll("\"", "&quot;");
+}
+
+function parseBoolean(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  if (["1", "true", "yes", "on", "enabled"].includes(normalized)) {
+    return true;
+  }
+
+  if (["0", "false", "no", "off", "disabled"].includes(normalized)) {
+    return false;
+  }
+
+  return false;
 }
 
 async function readJson(request) {

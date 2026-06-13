@@ -6,6 +6,7 @@ struct WorkspaceObject: Identifiable, Codable, Hashable {
         case explanationCard
         case diagram
         case image
+        case loading
         case widget
     }
 
