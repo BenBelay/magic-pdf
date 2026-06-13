@@ -1,0 +1,9 @@
+.DS_Store
+node_modules/
+.env
+*.xcuserstate
+**/*.xcworkspace/xcuserdata/
+**/*.xcodeproj/xcuserdata/
+DerivedData/
+build/
+.build/
